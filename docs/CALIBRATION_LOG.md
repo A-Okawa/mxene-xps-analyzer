@@ -277,3 +277,30 @@ are unchanged.
   are recognised. When a report holds several provider fits for one region, the comparison table keeps the last one
   (unchanged behaviour of `dataset.build_sample`) and the UI now says so.
 Tests: `tests/test_provider_report_variants.py`, `tests/test_upload_match.py` (synthetic numbers only).
+
+## v1.7.0 — analysis-quality (QC) layer and traceability (2026-11-27; category A, software only)
+
+No change to the KB (1.5.0), peak models, windows, constraints, start values, background algorithms or
+quantification formulas. Re-running 40 fit/quantification cases (practice data, test fixtures and a measured
+Ti3C2Tx dataset kept outside the repository) before and after the change gave identical component tables, metrics,
+diagnostics and quantities; the only difference is a new note where provider bands with the same neutral label were
+already being summed.
+- Import (P0): a missing or invalid value in a multi-region export (`289.0,NaN`, `289.0,`) used to be read as a
+  header line, silently cutting the region in two (C 1s 161 -> 40 points in a test). Such rows are now ignored,
+  counted and listed with their file line numbers; the region is kept whole.
+- `fit_quality.py`: per-fit items (convergence, points per parameter, residual runs test, background as computed,
+  window edges, components in range, identifiability, initial-value dependence, input data) -> overall status
+  (worst required item; a required item not evaluated blocks PASS). R2, RMSE/noise, lag-1 autocorrelation and
+  clipped points are reference values only.
+- Runs-test defaults (provisional, editable): CAUTION |z| > 3, WARNING |z| > 5. Basis: simulated spectra with a correct
+  peak model and white noise, processed exactly as the app does (linear end-point background): with single-point end
+  points, |z| > 3 in up to ~30 % and |z| > 5 in up to ~9 % of correctly modelled spectra (the noisy background itself
+  produces structured residuals); with 5-point end averaging, |z| > 3 in <= 13 % and |z| > 5 in <= 0.5 %.
+- Initial-value check: seeded multi-start (default 10 + KB start), equivalent fits = dAIC < 2 from the best; span
+  criteria reuse the identifiability thresholds (0.05 / 0.10).
+- Shirley outcome (converged / iteration limit / fallback to linear / inverted step) and optimizer termination are now
+  reported; previously a fallback or non-convergence was silent.
+- Quantification: duplicate (core level, component) rows in a user table are refused (they doubled an area); provider
+  bands with the same neutral label are still summed, now with a note.
+- Exports carry the processing record (file, SHA-256, rows read/ignored with line numbers, points used, processing
+  order, background details, clipped points, optimizer settings and termination) and the QC report.

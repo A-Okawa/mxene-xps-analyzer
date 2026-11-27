@@ -179,3 +179,33 @@ def test_fit_check_tab1_without_data_explains_what_to_do():
 
 def test_default_structure_is_ti3c2tx():
     assert _app().selectbox(key="sb_structure").value == "Ti3C2Tx"
+
+
+# ---------------------------------------------------------------- analysis-quality panel (artificial practice data)
+def test_fit_check_shows_analysis_quality_and_runs_initial_value_check():
+    at = _app("en")
+    at.radio(key="v_src").set_value("upload").run()
+    at.checkbox(key="v_demo").check().run()
+    at.button(key="btn_fit").click().run()
+    assert not at.exception
+    fs = next(iter(at.session_state["fits"].values()))
+    assert fs["qc"]["overall"] in ("PASS", "CAUTION", "WARNING", "FAIL", "NOT EVALUATED")
+    assert next(i for i in fs["qc"]["items"] if i["key"] == "initial_value_dependence")["status"] == "NOT EVALUATED"
+    assert any("Analysis quality" in m.value for m in at.markdown)
+    ms_btn = next(b for b in at.button if b.label.startswith("Check initial-value dependence"))
+    ms_btn.click().run()
+    assert not at.exception
+    fs = next(iter(at.session_state["fits"].values()))
+    assert fs["multistart"] is not None
+    assert next(i for i in fs["qc"]["items"] if i["key"] == "initial_value_dependence")["status"] != "NOT EVALUATED"
+    assert fs["trace"]["input"]["file"].startswith("tests/fixtures/synthetic_")
+
+
+def test_compare_tab_lists_quality_per_refit_and_report_counts():
+    at = _app("en")
+    at.radio(key="xs_src").set_value("demo").run()
+    assert not at.exception
+    cnt = at.session_state["xs_counts"]
+    assert cnt["complete"] and cnt["curve_fit_summaries_found"] == cnt["curve_fit_summaries_read"] > 0
+    assert any("Report read: provider fits" in c.value for c in at.caption)
+    assert any("analysis quality" in list(d.value.columns) for d in at.dataframe)

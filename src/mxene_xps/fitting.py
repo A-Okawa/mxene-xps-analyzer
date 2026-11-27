@@ -50,29 +50,53 @@ def linear_background(x: np.ndarray, y: np.ndarray, endpoint_avg: int = 1) -> np
     return lo + (hi - lo) * (x - x[0]) / (x[-1] - x[0])
 
 
-def shirley_background(x: np.ndarray, y: np.ndarray, endpoint_avg: int = 1, max_iter: int = 100, tol: float = 1e-6) -> np.ndarray:
-    """Iterative Shirley approximation on ascending BE.
+def shirley_background_info(x: np.ndarray, y: np.ndarray, endpoint_avg: int = 1, max_iter: int = 100,
+                            tol: float = 1e-6) -> tuple[np.ndarray, dict]:
+    """Iterative Shirley approximation on ascending BE, plus a record of what was actually done.
 
     B(E) = I_low + (I_high - I_low) * A(E_low..E) / A_total, with A computed from
     (y - B) clipped at zero.  Uses a trapezoidal cumulative integral (non-uniform grids OK).
+    The returned background is identical to the earlier ``shirley_background``; ``info`` only reports
+    the outcome: converged / iteration limit reached / fell back to a linear background, and an inverted step.
     """
+    info = {"method": "shirley", "endpoint_avg": int(endpoint_avg), "max_iter": max_iter, "tol": tol,
+            "iterations": 0, "converged": False, "fallback": None}
     if len(y) < 3:
-        return linear_background(x, y, endpoint_avg)
+        info.update(method_used="linear", fallback="fewer than 3 points")
+        return linear_background(x, y, endpoint_avg), info
     lo, hi = _end_mean(y, endpoint_avg, "low"), _end_mean(y, endpoint_avg, "high")
+    info.update(I_low_end=lo, I_high_end=hi, inverted_step=bool(lo > hi))
     b = linear_background(x, y, endpoint_avg)
-    for _ in range(max_iter):
+    for it in range(1, max_iter + 1):
         s = np.maximum(y - b, 0.0)
         cum = np.concatenate([[0.0], np.cumsum(0.5 * (s[1:] + s[:-1]) * np.diff(x))])
         if cum[-1] <= 0:
-            return linear_background(x, y, endpoint_avg)
+            info.update(iterations=it, method_used="linear", fallback="no positive signal above the background")
+            return linear_background(x, y, endpoint_avg), info
         new_b = lo + (hi - lo) * cum / cum[-1]
         if np.max(np.abs(new_b - b)) < tol * max(1.0, float(np.max(np.abs(y)))):
-            return new_b
+            info.update(iterations=it, converged=True, method_used="shirley")
+            return new_b, info
         b = 0.5 * b + 0.5 * new_b
-    return b
+    info.update(iterations=max_iter, method_used="shirley (not converged)")
+    return b, info
+
+
+def shirley_background(x: np.ndarray, y: np.ndarray, endpoint_avg: int = 1, max_iter: int = 100, tol: float = 1e-6) -> np.ndarray:
+    """Iterative Shirley approximation on ascending BE (see ``shirley_background_info``)."""
+    return shirley_background_info(x, y, endpoint_avg, max_iter, tol)[0]
+
+
+def linear_background_info(x: np.ndarray, y: np.ndarray, endpoint_avg: int = 1) -> tuple[np.ndarray, dict]:
+    return linear_background(x, y, endpoint_avg), {"method": "linear", "method_used": "linear", "endpoint_avg": int(endpoint_avg)}
 
 
 BACKGROUNDS = {"shirley": shirley_background, "linear": linear_background}
+_BACKGROUNDS_INFO = {"shirley": shirley_background_info, "linear": linear_background_info}
+OPTIMIZER = {"function": "scipy.optimize.least_squares", "method": "trf", "loss": "linear",
+             "bounds": "per-component BE/FWHM windows (KB), eta 0-1, area 0-3x integrated signal",
+             "start": "KB centre and FWHM, eta 0.35, areas by NNLS at the starting shapes",
+             "residual_scale": "max(std(y-bg), 0.05*max(y-bg), 1)", "random_seed": None}
 
 
 @dataclass
@@ -116,7 +140,16 @@ def fit_core_level(x, y, components: list[FitComponent], background: str = "shir
             diag.append(f"{c.name}: starting position(s) lie outside the measured BE range "
                         f"({lo_x:.2f}–{hi_x:.2f} eV); the component may be unconstrained by data.")
 
-    bg = BACKGROUNDS[background](x, y, endpoint_avg=endpoint_avg)
+    bg, bg_info = _BACKGROUNDS_INFO[background](x, y, endpoint_avg=endpoint_avg)
+    if bg_info.get("fallback"):
+        diag.append(f"Shirley background fell back to a linear background ({bg_info['fallback']}); the fit used a "
+                    "linear background although Shirley was selected.")
+    elif background == "shirley" and not bg_info.get("converged"):
+        diag.append(f"Shirley background did not converge within {bg_info['max_iter']} iterations; the last iterate was used.")
+    if bg_info.get("inverted_step"):
+        diag.append("Shirley background: the low-BE end is more intense than the high-BE end (inverted step); "
+                    "check the fit window and the end points.")
+    n_clipped = int(np.sum((y - bg) < 0))
     ys = np.maximum(y - bg, 0.0)
     total_area = max(float(_trapz(ys, x)), 1.0)
 
@@ -154,10 +187,14 @@ def fit_core_level(x, y, components: list[FitComponent], background: str = "shir
         "AIC": float(n * np.log(max(sse / n, 1e-300)) + 2 * k),
         "BIC": float(n * np.log(max(sse / n, 1e-300)) + k * np.log(n)),
         "background": background, "endpoint_avg": endpoint_avg,
+        "background_info": bg_info, "n_negative_clipped": n_clipped, "nfev": int(res.nfev), "status": int(res.status),
+        "optimizer": {**OPTIMIZER, "max_nfev": max_nfev}, "BE_range": [float(x[0]), float(x[-1])],
         "note": "Independent QC fit; Shirley background is an uncalibrated approximation." if background == "shirley"
         else "Independent QC fit.",
     }
 
+    if not res.success:
+        diag.append(f"Optimizer did not converge ({res.message}); parameters are the last iterate, not a fit result.")
     rows, tot = [], 0.0
     span = np.array(ub) - np.array(lb)
     for i, c in enumerate(components):

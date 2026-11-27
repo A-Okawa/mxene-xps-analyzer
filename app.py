@@ -40,6 +40,8 @@ from mxene_xps.identifiability import assess as assess_identifiability, warnings
 from mxene_xps.provenance import PROVENANCE, start_value_provenance  # noqa: E402
 from mxene_xps.quantification import provisional_report  # noqa: E402
 from mxene_xps.reporting import calibration_summary, calibration_summary_html, fits_export, git_commit  # noqa: E402
+from mxene_xps.fit_quality import QC_DEFAULTS, evaluate_fit, multistart, trace as fit_trace  # noqa: E402
+from mxene_xps.dataset import report_parse_counts  # noqa: E402
 from mxene_xps.release import release_info  # noqa: E402
 from mxene_xps import sensitivity as sens  # noqa: E402
 from mxene_xps.validation import (IDENTIFIABILITY_WARNING, compare_components, compare_grouped,  # noqa: E402
@@ -279,6 +281,49 @@ tab_x, tab_v, tab_q, tab_rep, tab_kb, tab_req = st.tabs(
     [ui("1. 一括読込・試料比較", "1. Import & compare"), ui("2. フィット検証", "2. Fit check"),
      ui("3. 定量", "3. Quantification"), ui("4. レポート", "4. Report"),
      ui("5. 知識ベース", "5. Knowledge base"), ui("6. 測定依頼", "6. Request")])
+
+
+QC_NAME = {"PASS": lambda: ui("PASS（合格）", "PASS"), "CAUTION": lambda: ui("CAUTION（注意）", "CAUTION"),
+           "WARNING": lambda: ui("WARNING（警告）", "WARNING"), "FAIL": lambda: ui("FAIL（不合格）", "FAIL"),
+           "NOT EVALUATED": lambda: ui("NOT EVALUATED（未評価）", "NOT EVALUATED")}
+QC_COLOR = {"PASS": "#d8f0d8", "CAUTION": "#fff0c2", "WARNING": "#fde2c2", "FAIL": "#f7d0d0", "NOT EVALUATED": "#ececec"}
+QC_LABEL_JA = {"convergence": "最適化の収束", "points_per_parameter": "自由パラメータ 1 個あたりの点数",
+               "residual_runs": "残差のランダム性（連検定）", "background": "バックグラウンド（実際の計算）",
+               "parameter_bounds": "BE・FWHM が範囲の端", "components_in_range": "成分が測定範囲内",
+               "identifiability": "成分の同定可能性", "initial_value_dependence": "初期値依存性", "input_data": "入力データ",
+               "ref_R2": "R²（参考）", "ref_rmse_noise": "RMSE／推定ノイズ（参考）", "ref_lag1": "残差の隣接相関（参考）",
+               "ref_clipped": "背景より下で 0 にした点（参考）"}
+
+
+def qc_frame(rep_) -> pd.DataFrame:
+    f = rep_.frame()
+    f["label"] = [ui(QC_LABEL_JA.get(k, l), l) for k, l in zip(f["key"], f["label"])]
+    f["required"] = [ui("必須", "required") if r else ui("参考", "reference") for r in f["required"]]
+    cols = {"label": ui("項目", "item"), "status": ui("判定", "status"), "value": ui("値", "value"),
+            "criterion": ui("基準", "criterion"), "reason": ui("理由", "reason"), "basis": ui("基準の根拠", "basis"),
+            "what_to_check": ui("確認すること", "what to check"), "required": ui("区分", "type")}
+    return f[list(cols)].rename(columns=cols)
+
+
+def show_qc(rep_, key: str) -> None:
+    """Overall status always visible; items in a collapsed table (Analysis Quality panel)."""
+    col = QC_COLOR.get(rep_.overall, "#ececec")
+    st.markdown(f"<div style='background:{col};padding:8px 12px;border-radius:6px'><b>"
+                + ui("解析の品質：", "Analysis quality: ") + QC_NAME[rep_.overall]() + "</b> — " + rep_.overall_reason
+                + "</div>", unsafe_allow_html=True)
+    st.caption(ui("「収束」は計算が終わったことを示すだけです。結果を使えるかはこの総合評価で判断してください"
+                  "（必須項目の最悪値。良い項目で悪い項目を相殺しません）。",
+                  "'Converged' only means the computation finished; use this overall status (worst required item; good "
+                  "items never offset bad ones) to decide whether the result can be used."))
+    with st.expander(ui("品質の項目・値・基準・理由", "QC items, values, criteria and reasons"), expanded=rep_.overall in ("FAIL",)):
+        f = qc_frame(rep_)
+        stc = ui("判定", "status")
+        st.dataframe(f.style.map(lambda v: f"background-color:{QC_COLOR.get(v, '')}" if v in QC_COLOR else "", subset=[stc]),
+                     hide_index=True)
+        st.caption(ui("暫定値と書いた基準は、確立した基準がないためのソフトの既定値です（タブ 2 の「QC の判定基準」で変更可）。"
+                      "参考の項目は判定に使いません。",
+                      "Criteria marked provisional are software defaults because no established criterion exists (editable "
+                      "under 'QC thresholds'). Reference items are never used for the overall status."))
 
 
 def steps(ja: str, en: str) -> None:
@@ -575,6 +620,7 @@ with tab_x:
         try:
             meta_df = smeta.read(meta_file.getvalue()) if meta_file is not None else None
             bands_x, act_x = ds.read_provider_report(rep_file.getvalue(), base_name(rep_file.name))
+            st.session_state["xs_counts"] = report_parse_counts(rep_file.getvalue(), base_name(rep_file.name), bands_x, act_x)
             files = list(dict.fromkeys(bands_x["data_file"]))
             _multi = (bands_x.drop_duplicates("summary_index").groupby(["data_file", "core_level"]).size())
             st.session_state["xs_multi_fit"] = [(str(f).rsplit(".", 1)[0], c, int(n)) for (f, c), n in _multi.items() if n > 1]
@@ -603,6 +649,17 @@ with tab_x:
                        "ほかのフィットとの照合はタブ 2（フィット検証）で選べます。",
                        "{s} {c}: the report has {n} provider fits; the comparison tables show the last one. "
                        "Pick the others in tab 2 (Fit check).", s=_stem, c=_core, n=_n))
+    _cnt = st.session_state.get("xs_counts") if samples_x else None
+    if _cnt:
+        _cmsg = ui("報告書の読み取り：業者のフィット {a}/{b} 件、原子濃度表 {c}/{d} 件（読めた数／ファイル内の数）",
+                   "Report read: provider fits {a}/{b}, atomic concentration tables {c}/{d} (read / found in the file)",
+                   a=_cnt["curve_fit_summaries_read"], b=_cnt["curve_fit_summaries_found"],
+                   c=_cnt["atomic_concentration_tables_read"], d=_cnt["atomic_concentration_tables_found"])
+        if _cnt["complete"]:
+            st.caption("✅ " + _cmsg)
+        else:
+            say("WARNING", _cmsg + ui("。読めなかった部分があります。報告書の書式が想定と違う可能性があるので、該当する値は比較表に入っていません。",
+                                      ". Some parts could not be read (unexpected report layout); their values are missing from the tables."))
     _rows = st.session_state.get("xs_match") if samples_x else None
     if _rows:
         _kind = {"multi": ui("複数領域（再フィットに使用）", "multi-region (refit)"),
@@ -619,19 +676,24 @@ with tab_x:
         _n_used = sum(r["status"] == "used" for r in _rows)
         _n_bad = sum(r["status"] not in ("used", "superseded", "survey") for r in _rows)
         _n_smp = len({r["stem"] for r in _rows if r["status"] == "used"})
-        (st.warning if _n_bad else st.success)(ui(
-            "CSV {n} ファイルのうち {u} ファイルを {k} 試料の再フィットに使いました。対応できなかったファイル：{b}。詳しくは下の表を開いてください。",
-            "{u} of {n} CSV files are used for the refits of {k} sample(s); files not matched or not read: {b}. Open the table below for details.",
-            n=len(_rows), u=_n_used, k=_n_smp, b=_n_bad))
+        _n_gap = sum(bool(r.get("ignored_rows")) for r in _rows)
+        (st.warning if _n_bad or _n_gap else st.success)(ui(
+            "CSV {n} ファイルのうち {u} ファイルを {k} 試料の再フィットに使いました。対応できなかったファイル：{b}。"
+            "欠損・不正な行があったファイル：{g}。詳しくは下の表を開いてください。",
+            "{u} of {n} CSV files are used for the refits of {k} sample(s); files not matched or not read: {b}; files with "
+            "missing/invalid rows: {g}. Open the table below for details.",
+            n=len(_rows), u=_n_used, k=_n_smp, b=_n_bad, g=_n_gap))
         with st.expander(ui("読み込んだファイルと試料の対応（{n} ファイル）", "Uploaded files and the samples they were matched to ({n} files)",
-                            n=len(_rows)), expanded=any(r["status"] not in ("used", "superseded", "survey") for r in _rows)):
+                            n=len(_rows)), expanded=any(r["status"] not in ("used", "superseded", "survey") or r.get("ignored_rows")
+                                                        for r in _rows)):
             st.caption(ui("報告書のデータファイル名（例：okawa121.spe → okawa121_…）で照合します。同じ内殻に複数領域ファイルと curve ファイルの"
                           "両方があるときは、複数領域ファイルで再フィットします。",
                           "Files are matched by the provider data-file name (e.g. okawa121.spe → okawa121_…). When both a multi-region "
                           "file and a curve file supply a core level, the multi-region file is refitted."))
             st.dataframe(pd.DataFrame([{ui("ファイル", "file"): r["file"], ui("種類", "kind"): _kind[r["kind"]],
                                         ui("試料", "sample"): _labels.get(r["stem"], "—"), ui("内殻", "core levels"): r["regions"],
-                                        ui("状態", "status"): _status[r["status"]] + (f"（{r['detail']}）" if r["detail"] else "")}
+                                        ui("状態", "status"): _status[r["status"]] + (f"（{r['detail']}）" if r["detail"] else ""),
+                                        ui("除外した行", "ignored rows"): r.get("ignored_rows") or ""}
                                        for r in _rows]), hide_index=True)
         if not any(r["kind"] == "multi" and r["status"] == "used" for r in _rows):
             say("CAUTION", ui("複数領域ファイル（*_multi.csv）がありません。curve ファイルは業者のフィット範囲だけを含むため、"
@@ -680,6 +742,18 @@ with tab_x:
         if any(s.python for s in sel):
             st.markdown(ui("#### Python の再フィット — {c}（面積分率。同定可能性は縦長の表に）", "#### Python refit — {c} (area fraction; identifiability in the long table)", c=core_pick))
             st.dataframe(_w("area fraction [python]", core_pick))
+            _qrows = [{ui("試料", "sample"): x.sample, ui("解析の品質", "analysis quality"): QC_NAME[py["qc"].overall](),
+                       ui("理由", "reason"): py["qc"].overall_reason}
+                      for x in samples_x if x.sample in chosen for c_, py in x.python.items() if c_ == core_pick and py.get("qc")]
+            if _qrows:
+                _qf = pd.DataFrame(_qrows)
+                _qc_col = ui("解析の品質", "analysis quality")
+                st.dataframe(_qf.style.map(lambda v: f"background-color:{QC_COLOR.get(v.split('（')[0], '')}", subset=[_qc_col]),
+                             hide_index=True)
+                st.caption(ui("初期値依存性はここでは評価しないため、ほかに問題がなくても「NOT EVALUATED（未評価）」になります。"
+                              "タブ 2 で試料と内殻を選び「初期値依存性を調べる」を押すと評価できます。",
+                              "Initial-value dependence is not evaluated here, so the status is at best NOT EVALUATED; "
+                              "evaluate it in tab 2 (Check initial-value dependence)."))
         for oc in ("O 1s", "F 1s"):
             if oc in cores_x and oc != core_pick:
                 st.markdown(ui("#### {o} の分率", "#### {o} fractions", o=oc))
@@ -848,6 +922,21 @@ with tab_v:
         corr_th = st.number_input(ui("面積の相関で警告する |r| ≥（同定可能性の診断）", "Area-correlation flag |r| ≥ (identifiability diagnostic)"),
                                   0.0, 1.0, 0.8, 0.05, key="th_corr")
         st.caption(vd.get("note", ""))
+        st.markdown(ui("**解析の品質（暫定値）**", "**Analysis quality (provisional defaults)**"))
+        q1, q2, q3 = st.columns(3)
+        qc_th = {
+            "runs_z_caution": q1.number_input(ui("連検定 |z| CAUTION >", "runs test |z| CAUTION >"), 0.0,
+                                              value=float(QC_DEFAULTS["runs_z_caution"]), step=0.5, key="qth_rz1"),
+            "runs_z_warning": q1.number_input(ui("連検定 |z| WARNING >", "runs test |z| WARNING >"), 0.0,
+                                              value=float(QC_DEFAULTS["runs_z_warning"]), step=0.5, key="qth_rz2"),
+            "points_per_param_warning": q2.number_input(ui("点数／パラメータ数 WARNING <", "points per parameter WARNING <"), 1.0,
+                                                        value=float(QC_DEFAULTS["points_per_param_warning"]), step=0.5, key="qth_ppp"),
+            "n_starts": int(q3.number_input(ui("初期値依存性：試行回数", "initial-value check: starts"), 2, 100,
+                                            int(QC_DEFAULTS["n_starts"]), 1, key="qth_ns")),
+            "seed": int(q3.number_input(ui("乱数シード", "random seed"), 0, 2**31 - 1, int(QC_DEFAULTS["seed"]), 1, key="qth_seed")),
+        }
+        st.caption(ui("初期値依存性の幅の基準は、既存の同定可能性の基準（0.05 / 0.10）をそのまま使います。",
+                      "The initial-value span criteria reuse the existing identifiability thresholds (0.05 / 0.10)."))
     if kb_comps:
         with st.expander(ui("開始モデル（初期値と範囲）を確認・編集", "Starting model (start values and windows): view / edit"), expanded=False):
             st.markdown(ui("初期値とフィット範囲は編集できます（変更は記録されます）。文献値は参考表示だけで、拘束には使いません。",
@@ -978,15 +1067,30 @@ with tab_v:
                 raise ValueError(ui("複数領域ファイルの中から有効な領域を選んでください。", "Select a valid region of the multi-region file."))
             elif raw_file is not None:
                 sp = SPECTRUM_IMPORTERS[importer](raw_file.getvalue())
+                sp.source_name = raw_file.name
             elif use_demo and demo_tag:
                 sp = list(SPECTRUM_IMPORTERS.values())[0]((FIX / f"synthetic_{demo_tag}_raw.csv").read_bytes())
             else:
                 raise ValueError(ui("生データを入れるか、合成デモデータにチェックを入れてください。", "Upload a raw spectrum or tick the demo option."))
+            if raw_file is not None and region_sp is not None and v_src != "tab1":
+                sp.source_name = raw_file.name
+            if raw_file is not None and v_src != "tab1":
+                import hashlib
+                sp.source_sha256 = hashlib.sha256(raw_file.getvalue()).hexdigest()
+            elif use_demo and raw_file is None and v_src != "tab1" and region_sp is None:
+                sp.source_name = f"tests/fixtures/synthetic_{demo_tag}_raw.csv (practice data)"
+            sp_read = sp
             if win is not None:
                 sp = crop(sp, *win)
             fr = fit_core_level(sp.be, sp.intensity, comps, background=bg, endpoint_avg=int(endavg), corr_threshold=corr_th,
                                 spectrum_core_level=sp.core_level)
-            st.session_state.setdefault("fits", {})[fit_key] = {"fit": fr, "import_notes": sp.notes,
+            _settings = {"background": bg, "endpoint_avg": int(endavg), "profile": profile_key, "kb_version": KB.version,
+                         "model_overrides": model_log, "source_region": sp.region, "fit_window_eV": list(win) if win else None,
+                         "area_correlation_flag": corr_th}
+            st.session_state.setdefault("fits", {})[fit_key] = {"fit": fr, "import_notes": sp.notes, "spectrum_obj": sp,
+                                                             "trace": {**fit_trace(fr, sp, comps, _settings),
+                                                                       "points_before_window_crop": int(len(sp_read.be))},
+                                                             "multistart": None,
                                                              "core": core, "spectrum": (sp.be, sp.intensity, sp.core_level),
                                                              "ident": assess_identifiability(fr),
                                                              "settings": {"background": bg, "endpoint_avg": int(endavg),
@@ -1010,6 +1114,55 @@ with tab_v:
         k3.metric("RMSE", f"{m['RMSE']:.4g}")
         k4.metric("AIC", f"{m['AIC']:.1f}")
         k5.metric("BIC", f"{m['BIC']:.1f}")
+        qc_rep = evaluate_fit(fr, fitstate.get("ident"), spectrum=fitstate.get("spectrum_obj"),
+                              multi=fitstate.get("multistart"), thresholds=qc_th)
+        fitstate["qc"] = qc_rep.to_dict()
+        show_qc(qc_rep, fit_key)
+        bc1, bc2, bc3 = st.columns([2, 1, 1])
+        if bc1.button(ui("初期値依存性を調べる（{n} 通りの初期値で再フィット）", "Check initial-value dependence ({n} random starts)",
+                         n=qc_th["n_starts"]), key=f"btn_ms_{fit_key}"):
+            _sp = fitstate["spectrum_obj"]
+            with st.spinner(ui("初期値を変えて再フィット中…", "Refitting from random start values…")):
+                fitstate["multistart"] = multistart(_sp.be, _sp.intensity, comps, n_starts=qc_th["n_starts"], seed=qc_th["seed"],
+                                                    background=bg, endpoint_avg=int(endavg), spectrum_core_level=_sp.core_level,
+                                                    corr_threshold=corr_th)
+            st.rerun()
+        bc2.download_button(ui("QC レポート .csv", "QC report .csv"), csv_bytes(qc_rep.frame()),
+                            file_name=f"{sample_name}_{core.replace(' ', '')}_QC.csv", key=f"dl_qc_csv_{fit_key}")
+        bc3.download_button(ui("QC・処理履歴 .json", "QC + processing record .json"),
+                            json.dumps({"qc": qc_rep.to_dict(), "processing": fitstate.get("trace"),
+                                        "multistart": None if fitstate.get("multistart") is None else
+                                        json.loads(fitstate["multistart"].table.to_json(orient="records")),
+                                        "release": release_info(KB, commit=git_commit(ROOT))}, indent=2, default=str).encode("utf-8"),
+                            file_name=f"{sample_name}_{core.replace(' ', '')}_QC.json", mime="application/json", key=f"dl_qc_json_{fit_key}")
+        ms = fitstate.get("multistart")
+        if ms is not None:
+            with st.expander(ui("初期値依存性の結果（{n} 回中 {e} 回が同等の解）", "Initial-value check ({e} of {n} fits equivalent)",
+                                n=len(ms.table), e=ms.n_equivalent)):
+                st.caption(ui("同等の解＝最良の解からの ΔAIC が 2 未満。開始値は各成分の範囲内で一様乱数（シード {s}）。モデル・範囲・拘束は変えていません。",
+                              "Equivalent = ΔAIC < 2 from the best fit. Start values uniform within each component window "
+                              "(seed {s}); model, windows and constraints unchanged.", s=ms.settings["seed"]))
+                st.dataframe(ms.table.style.format({c: "{:.4g}" for c in ms.table.columns if pd.api.types.is_float_dtype(ms.table[c])},
+                                                   na_rep=""), hide_index=True)
+                st.markdown(ui("同等の解のあいだの面積分率の幅（成分ごと／役割ごと）", "Area-fraction span among equivalent fits (per component / per role)"))
+                st.dataframe(pd.concat([ms.component_span.rename("span").to_frame().assign(level="component"),
+                                        ms.role_span.rename("span").to_frame().assign(level="role")]).round(4))
+        with st.expander(ui("実施した自動処理と処理履歴", "Automatic processing and processing record")):
+            _t = fitstate.get("trace") or {}
+            _inp = _t.get("input") or {}
+            st.markdown(ui(
+                "- 入力：{f}（{r}）\n- 読んだ行 {a} 点／除外した行 {d}（行番号 {l}）／フィットに使った点 {u}\n"
+                "- 処理の順序：{o}\n- バックグラウンドより下で 0 にした点：{c}\n- 最適化：{opt}（評価回数 {nf}、終了理由：{msg}）",
+                "- Input: {f} ({r})\n- rows read {a} / ignored {d} (lines {l}) / points used in the fit {u}\n"
+                "- Processing order: {o}\n- Points below the background set to 0: {c}\n- Optimizer: {opt} ({nf} evaluations; {msg})",
+                f=_inp.get("file") or "—", r=_inp.get("region") or _inp.get("core_level") or "—", a=_inp.get("points_read", "—"),
+                d=_inp.get("rows_ignored", "—"), l=", ".join(map(str, (_inp.get("ignored_file_lines") or [])[:20])) or "—",
+                u=_t.get("points_used_in_fit", "—"), o=" → ".join(_t.get("processing_order", [])),
+                c=_t.get("points_below_background_set_to_zero", "—"),
+                opt=f"{(_t.get('optimizer') or {}).get('function', '')} ({(_t.get('optimizer') or {}).get('method', '')})",
+                nf=_t.get("function_evaluations", "—"), msg=_t.get("optimizer_message", "—")))
+            st.caption(ui("外れ値の除去・平滑化・補間は行っていません。元のデータは書き換えていません。",
+                          "No outlier removal, smoothing or interpolation is applied; the original data are never modified."))
         st.dataframe(style_status(fr.components.assign(provenance="python_fit")), hide_index=True)
         ident = fitstate.get("ident")
         if ident is not None:
@@ -1049,7 +1202,11 @@ with tab_v:
             buf = io.BytesIO(); fig.savefig(buf, format=fmt, dpi=200)
             dl[i].download_button(ui("図 .{f}", "Plot .{f}", f=fmt), buf.getvalue(), file_name=f"{sample_name}_{core.replace(' ', '')}_fit.{fmt}")
         plt.close(fig)
-        dl[3].download_button(ui("成分 .csv", "Fit components .csv"), csv_bytes(fr.components.assign(provenance="python_fit")), file_name=f"{sample_name}_{core.replace(' ', '')}_python_fit.csv")
+        _diag = "" if qc_rep.overall in ("PASS", "CAUTION") else f"_QC-{qc_rep.overall.replace(' ', '_')}"
+        dl[3].download_button(ui("成分 .csv", "Fit components .csv"),
+                              csv_bytes(fr.components.assign(provenance="python_fit", qc_overall=qc_rep.overall,
+                                                             qc_reason=qc_rep.overall_reason)),
+                              file_name=f"{sample_name}_{core.replace(' ', '')}_python_fit{_diag}.csv")
         dl[4].download_button(ui("曲線 .csv", "Curves .csv"), csv_bytes(cv.assign(provenance="observed=raw_measurement; other columns=python_fit")), file_name=f"{sample_name}_{core.replace(' ', '')}_curves.csv")
         if fr.area_correlation is not None:
             with st.expander(ui("面積パラメータの相関行列", "Area-parameter correlation matrix")):
@@ -1224,7 +1381,15 @@ with tab_rep:
         if q.get("reclass") is not None and len(q["reclass"]):
             sections.append(("User role reclassifications", q["reclass"]))
     for k, v in fits.items():
-        sections += [(f"Python fit – {k}", v["fit"].components), (f"Fit diagnostics – {k}", v["fit"].diagnostics)]
+        _q = v.get("qc")
+        if _q:
+            sections += [(f"Analysis quality – {k}: {_q['overall']}", [_q["overall_reason"], _q["note"]]),
+                         (f"Analysis quality items – {k}", pd.DataFrame(_q["items"]).drop(columns=["key"]))]
+        _tr = v.get("trace")
+        if _tr:
+            sections.append((f"Processing record – {k}", json.dumps(_tr, indent=1, default=str)))
+        sections += [(f"Python fit – {k}" + ("" if not _q or _q["overall"] in ("PASS", "CAUTION") else f" [QC {_q['overall']}]"),
+                      v["fit"].components), (f"Fit diagnostics – {k}", v["fit"].diagnostics)]
         if v.get("ident") is not None:
             sections.append((f"Identifiability – {k} (statistical status only)", v["ident"]))
         if v.get("provider_raw_bands") is not None:

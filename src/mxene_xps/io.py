@@ -30,6 +30,9 @@ class Spectrum:
     max_jump_eV: float = 0.0
     region: Optional[str] = None       # e.g. "C1s" for a region taken from a multi-region file
     core_level: Optional[str] = None   # e.g. "C 1s"
+    dropped_lines: list[int] = field(default_factory=list)   # 1-based line numbers (in the source file) of ignored rows
+    source_name: Optional[str] = None  # file the spectrum was read from (recorded for traceability)
+    source_sha256: Optional[str] = None
 
 
 _NUM = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?")
@@ -43,29 +46,41 @@ def _is_num(tok: str) -> bool:
     return bool(_NUM.fullmatch(tok))
 
 
-def parse_two_column(data: bytes | str) -> Spectrum:
+def _data_like(line: str) -> bool:
+    """A data row, valid or not: starts with a number and has a second field ('289.0,1234', '289.0,NaN', '289.0,').
+
+    A lone number ('1', the PHI block counter) is a header line, not a data row.
+    """
+    toks = _split(line)
+    return bool(toks) and _is_num(toks[0]) and (len(toks) >= 2 or bool(re.search(r"[,;\t]", line)))
+
+
+def parse_two_column(data: bytes | str, line_numbers: Optional[list[int]] = None) -> Spectrum:
     """Generic two-column BE/intensity reader.
 
     Accepts comma/tab/semicolon/whitespace delimiters, optional header lines and
-    non-numeric/NaN rows (dropped and counted). Sorted to ascending BE.
+    non-numeric/NaN rows (dropped, counted and listed by line number in ``dropped_lines``). Sorted to ascending BE.
+    ``line_numbers`` maps the lines of ``data`` to line numbers of the original file (multi-region blocks).
     """
     text = data.decode("utf-8-sig", errors="replace") if isinstance(data, bytes) else data
     xs, ys = [], []
     dropped, header = 0, False
+    dropped_lines: list[int] = []
     seen_numeric = False
-    for line in text.splitlines():
+    for i, line in enumerate(text.splitlines()):
         if not line.strip():
             continue
+        lineno = line_numbers[i] if line_numbers is not None and i < len(line_numbers) else i + 1
         toks = _split(line)
         if len(toks) >= 2 and _is_num(toks[0]) and _is_num(toks[1]):
             x, y = float(toks[0]), float(toks[1])
             if np.isfinite(x) and np.isfinite(y):
                 xs.append(x); ys.append(y); seen_numeric = True
             else:
-                dropped += 1
+                dropped += 1; dropped_lines.append(lineno)
         else:
-            if seen_numeric:
-                dropped += 1
+            if seen_numeric or _data_like(line):
+                dropped += 1; dropped_lines.append(lineno)
             else:
                 header = True
     x, y = np.asarray(xs, float), np.asarray(ys, float)
@@ -83,9 +98,10 @@ def parse_two_column(data: bytes | str) -> Spectrum:
     descending = bool(x[0] > x[-1])
     order = np.argsort(x, kind="stable")
     sp = Spectrum(be=x[order], intensity=y[order], n_dropped=dropped, was_descending=descending, had_header=header,
-                  n_segments=n_seg, max_jump_eV=max_jump)
+                  n_segments=n_seg, max_jump_eV=max_jump, dropped_lines=dropped_lines)
     if dropped:
-        sp.notes.append(f"{dropped} non-numeric/NaN row(s) were ignored.")
+        shown = ", ".join(str(n) for n in dropped_lines[:20]) + (" …" if len(dropped_lines) > 20 else "")
+        sp.notes.append(f"{dropped} non-numeric/NaN row(s) were ignored (missing data points; file line(s) {shown}).")
     if len(np.unique(sp.be)) != len(sp.be):
         sp.notes.append("Duplicate BE values present; check the export (e.g. concatenated sweeps).")
     if n_seg > 1:
@@ -153,7 +169,8 @@ def crop(sp: Spectrum, lo: float, hi: float) -> Spectrum:
         raise ValueError(f"Only {int(m.sum())} points inside {lo:g}–{hi:g} eV; at least {MIN_POINTS} are required.")
     return Spectrum(be=sp.be[m], intensity=sp.intensity[m], n_dropped=sp.n_dropped, was_descending=sp.was_descending,
                     had_header=sp.had_header, notes=list(sp.notes) + [f"Cropped to {lo:g}–{hi:g} eV for fitting."],
-                    n_segments=sp.n_segments, max_jump_eV=sp.max_jump_eV, region=sp.region, core_level=sp.core_level)
+                    n_segments=sp.n_segments, max_jump_eV=sp.max_jump_eV, region=sp.region, core_level=sp.core_level,
+                    dropped_lines=list(sp.dropped_lines), source_name=sp.source_name, source_sha256=sp.source_sha256)
 
 
 # --- PHI MultiPak multi-region ASCII export --------------------------------------------------------------
@@ -168,40 +185,51 @@ def phi_region_to_core(name: str) -> Optional[str]:
     return f"{m.group(1)} {m.group(2)}" if m else None
 
 
-def split_phi_blocks(text: str) -> list[tuple[Optional[str], list[str], list[str]]]:
-    """Split text into (region_name, header_lines, data_lines) blocks at header->data transitions."""
-    blocks, header, data = [], [], []
-    for line in text.splitlines():
-        toks = _split(line)
-        numeric = len(toks) >= 2 and _is_num(toks[0]) and _is_num(toks[1])
-        if numeric:
-            data.append(line)
+def _phi_blocks_numbered(text: str) -> list[tuple[Optional[str], list[str], list[str], list[int]]]:
+    """(region_name, header_lines, data_lines, file_line_numbers_of_data_lines) per block.
+
+    Data rows include invalid ones ('289.0,NaN', '289.0,'): they stay in their block and are counted as dropped by
+    parse_two_column, instead of being read as a header that silently cuts the region short.  Blank lines are ignored.
+    """
+    blocks, header, data, nums = [], [], [], []
+    for n, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        if _data_like(line):
+            data.append(line); nums.append(n)
             continue
         if data:                      # text after data: close block
-            blocks.append((header, data))
-            header, data = [], []
-        if line.strip():
-            header.append(line.strip())
+            blocks.append((header, data, nums))
+            header, data, nums = [], [], []
+        header.append(line.strip())
     if data:
-        blocks.append((header, data))
+        blocks.append((header, data, nums))
     out = []
-    for h, d in blocks:
+    for h, d, ln in blocks:
         name = next((t for t in h if t not in ("Full",) and not re.fullmatch(r"\d+", t)), None)
-        out.append((name, h, d))
+        out.append((name, h, d, ln))
     return out
+
+
+def split_phi_blocks(text: str) -> list[tuple[Optional[str], list[str], list[str]]]:
+    """Split text into (region_name, header_lines, data_lines) blocks at header->data transitions."""
+    return [(name, h, d) for name, h, d, _ in _phi_blocks_numbered(text)]
 
 
 def parse_phi_multiregion(data: bytes | str) -> list[Spectrum]:
     """Split a PHI MultiPak multi-region (or survey) ASCII export into one Spectrum per region."""
     text = data.decode("utf-8-sig", errors="replace") if isinstance(data, bytes) else data
-    blocks = split_phi_blocks(text)
+    blocks = _phi_blocks_numbered(text)
     if not blocks:
         raise ValueError("No numeric BE/intensity blocks found.")
     out = []
-    for name, header, lines in blocks:
+    for name, header, lines, nums in blocks:
         if name is None and len(blocks) > 1:
             raise ValueError("A block without a region label was found; cannot split this file safely.")
-        sp = parse_two_column("\n".join(lines))
+        try:
+            sp = parse_two_column("\n".join(lines), line_numbers=nums)
+        except ValueError as e:
+            raise ValueError(f"Region '{name}': {e}") from None
         sp.region = name
         sp.core_level = phi_region_to_core(name) if name else None
         sp.had_header = bool(header)

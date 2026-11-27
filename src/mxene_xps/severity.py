@@ -23,13 +23,15 @@ _RULES = (
     ("WARNING", r"non-identifiable|boundary-limited|anticorrelated|strongly correlated|edge of its allowed window|"
                 r"outside the measured be range|area < 1 %|model-sensitive|\bfail\b|role-grouped qc has fail|"
                 r"unpaired band|no provider summary matches|segments separated by discontinuities|duplicate be|"
-                r"covariance could not be estimated"),
+                r"covariance could not be estimated|did not converge|fell back to a linear background|"
+                r"runs test|initial-value dependen|better local minimum|fewer data points per free parameter"),
     ("CAUTION", r"provisional|calibration.candidate|not validated|apparent metal deficiency|exceeds the ideal|unresolved|"
                 r"max.phase|atomic_percent input|nb 3s|transferred|reclassif|roles changed|edit\(s\) relative|"
                 r"mapping change|only one spin-orbit line|estimated|model-dependent|weakly identifiable|\breview\b|"
                 r"dopant|unusually wide|f residue|referencing|reference is|sputter|not yet recorded|"
                 r"no validated kb model|delta not finalized|not in the nominal|no .* framework_metal component|"
-                r"role-grouped qc requires review|individual components differ|outside every kb fit window"),
+                r"role-grouped qc requires review|individual components differ|outside every kb fit window|"
+                r"missing data points|inverted step"),
 )
 
 

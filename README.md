@@ -67,6 +67,18 @@ repository (`.gitignore` blocks data formats; only synthetic fixtures, templates
 | Peak table for quantification | CSV `sample, core_level, component, area, role` (+ element, BE, FWHM, notes) | raw area (RSF required), corrected area, or atomic % |
 | **Sample metadata** | CSV, template in `templates/sample_metadata_template.csv` (example for the next five samples: `templates/next_dataset_example.csv`) | sample ID, composition, MAX/MXene, synthesis, etchant, treatment, temperature, date, BE reference, notes, sputtering, comments; dataset-level only, never part of the KB |
 
+## Analysis quality (QC)
+
+Every Python fit gets an **analysis-quality** status (PASS / CAUTION / WARNING / FAIL / NOT EVALUATED), the worst of
+its required items: optimizer convergence, data points per free parameter, residual runs test, background as actually
+computed, BE/FWHM on a window edge, components inside the measured range, identifiability, initial-value dependence
+(seeded multi-start, run with a button in the Fit check tab) and input-data checks. "Converged" is reported separately
+and never implies PASS; a required item that was not evaluated keeps the overall status from being PASS. R2,
+RMSE/noise, residual autocorrelation and clipped points are reference values only. Provisional thresholds are editable
+under *QC thresholds*; their basis is in `docs/CALIBRATION_LOG.md` (v1.7.0). Each fit also carries a processing record
+(input file and SHA-256, ignored rows with line numbers, points used, processing order, optimizer settings), exported
+as CSV/JSON and in the HTML report. No outlier removal, smoothing or interpolation is applied.
+
 ## Screen language and workflow (tabs)
 
 The screen is in **Japanese by default**; switch with **🌐 Language / 言語** at the top of the sidebar, or open the app

@@ -127,6 +127,10 @@ def fits_export(fits: dict) -> dict:
             if v.get("component_qc") is not None else None,
             "grouped_qc": rec(v["grouped_qc"].assign(provenance="derived_quantity")) if v.get("grouped_qc") is not None else None,
             "qc_summary": v.get("summary"),
+            "analysis_quality": v.get("qc"),
+            "processing_record": v.get("trace"),
+            "initial_value_check": None if v.get("multistart") is None else {
+                "settings": v["multistart"].settings, "fits": rec(v["multistart"].table)},
         }
     return out
 

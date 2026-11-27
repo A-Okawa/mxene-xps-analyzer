@@ -15,6 +15,7 @@ language.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 
@@ -32,6 +33,7 @@ KINDS = ("multi", "curve", "survey", "other")
 class Matched:
     raw_regions: dict = field(default_factory=dict)   # stem -> list[Spectrum] for dataset.build_sample
     rows: list = field(default_factory=list)          # one row per uploaded file (for the matching table)
+    # rows also carry "sha256" and "ignored_rows" (missing/invalid data rows, with file line numbers)
 
 
 def base_name(name: str) -> str:
@@ -95,7 +97,8 @@ def match_uploads(files, data_files) -> Matched:
         name = base_name(f.name)
         kind = file_kind(name)
         stem = match_stem(name, stems)
-        row = {"file": name, "kind": kind, "stem": stem, "regions": "", "status": "", "detail": ""}
+        row = {"file": name, "kind": kind, "stem": stem, "regions": "", "status": "", "detail": "",
+               "sha256": hashlib.sha256(f.getvalue()).hexdigest(), "ignored_rows": ""}
         if stem is None:
             row["status"] = "no_sample"
             out.rows.append(row)
@@ -105,6 +108,7 @@ def match_uploads(files, data_files) -> Matched:
                 row["status"] = "survey"
             elif kind == "curve":
                 sp = parse_two_column(f.getvalue())
+                sp.source_name, sp.source_sha256 = name, hashlib.sha256(f.getvalue()).hexdigest()
                 label = name[len(stem) + 1:].rsplit("curve", 1)[0].split("_")[-1]
                 reg = re.sub(r"-\d+$", "", label)      # 'Ti2p-4' = the provider's fit variant 4 of region Ti2p
                 core = phi_region_to_core(reg)
@@ -115,14 +119,21 @@ def match_uploads(files, data_files) -> Matched:
                 else:
                     sp.region, sp.core_level = reg, core
                     curve[stem].setdefault(core, sp)    # first variant (file-name order) if several
+                    if sp.n_dropped:
+                        row["ignored_rows"] = f"{sp.n_dropped} (lines {', '.join(map(str, sp.dropped_lines[:10]))})"
                     row["regions"], row["status"] = core, "used"
             else:
                 regs = [r for r in parse_phi_multiregion(f.getvalue()) if r.core_level]
+                for r in regs:
+                    r.source_name, r.source_sha256 = name, hashlib.sha256(f.getvalue()).hexdigest()
                 if not regs:
                     row["status"] = "no_core_level"
                 for r in regs:
                     multi[stem][r.core_level] = r
                 row["regions"] = ", ".join(r.core_level for r in regs)
+                bad = [(r.core_level, r.n_dropped, r.dropped_lines) for r in regs if r.n_dropped]
+                if bad:
+                    row["ignored_rows"] = "; ".join(f"{c}: {n} (lines {', '.join(map(str, ln[:10]))})" for c, n, ln in bad)
                 row["status"] = row["status"] or "used"
         except Exception as e:  # noqa: BLE001
             row["status"], row["detail"] = "failed", str(e)

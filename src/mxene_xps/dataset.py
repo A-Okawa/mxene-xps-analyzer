@@ -20,6 +20,7 @@ from .io import phi_region_to_core
 from .knowledge_base import KnowledgeBase
 from .multipak import map_to_kb, pair_spin_orbit, pptx_slide_texts, read_multipak_provider
 from .quantification import QuantOptions, provisional_report, quantify_sample
+from .fit_quality import evaluate_fit, trace as fit_trace
 from .sample_metadata import infer_structure, metal_fractions
 
 
@@ -196,7 +197,8 @@ def build_sample(data_file: str, bands: pd.DataFrame, act: pd.DataFrame, kb: Kno
                                input_mode="atomic_percent", nominal_metal_stoich=nom if len(nom) > 1 else {},
                                nb_suboxide_validated=bool(kb.raw.get("calibration_status", {}).get("nb3d_suboxide_like_validated", False)),
                                phase=spec.get("phase", meta.get("phase") or "MXene"), a_target=spec.get("a_target"),
-                               provisional_reasons=tuple(kb.raw.get("calibration_status", {}).get("delta_finalization_blocked_by", [])) + tuple(extra))
+                               provisional_reasons=tuple(kb.raw.get("calibration_status", {}).get("delta_finalization_blocked_by", [])) + tuple(extra),
+                               duplicate_components="sum")
             q = quantify_sample(pd.DataFrame(rows), {}, opt)
             res.quant_values, res.quant_warnings = q.values, q.warnings
             res.provisional = provisional_report(q.values, opt)
@@ -205,7 +207,11 @@ def build_sample(data_file: str, bands: pd.DataFrame, act: pd.DataFrame, kb: Kno
         core = sp.core_level
         if core in models and core not in UNSUPPORTED_REGIONS:
             fr = fit_core_level(sp.be, sp.intensity, models[core], spectrum_core_level=core)
-            res.python[core] = {"fit": fr, "ident": assess(fr)}
+            ident = assess(fr)
+            res.python[core] = {"fit": fr, "ident": ident, "spectrum": sp,
+                                "qc": evaluate_fit(fr, ident, spectrum=sp),
+                                "trace": fit_trace(fr, sp, models[core], {"background": "shirley", "endpoint_avg": 1,
+                                                                         "profile": profile, "kb_version": kb.version})}
     return res
 
 
@@ -226,8 +232,10 @@ def long_table(samples: list[SampleResult]) -> pd.DataFrame:
                 rows.append({**base, "quantity": "area fraction", "value": r.area_total_estimated / tot if tot else np.nan,
                              "provenance": "derived_quantity"})
         for core, py in s.python.items():
+            qc = py.get("qc")
             for r in py["ident"].itertuples():
-                base = {**g, "core_level": core, "component": r.component, "provider_label": None, "identifiability": r.status}
+                base = {**g, "core_level": core, "component": r.component, "provider_label": None, "identifiability": r.status,
+                        "python_fit_qc": qc.overall if qc is not None else None}
                 rows.append({**base, "quantity": "BE (eV) [python]", "value": r.BE, "provenance": "python_fit"})
                 rows.append({**base, "quantity": "area fraction [python]", "value": r.area_fraction, "provenance": "python_fit"})
         for r in s.act.itertuples() if len(s.act) else []:
@@ -257,3 +265,19 @@ def wide(long: pd.DataFrame, quantity: str, core: Optional[str] = None) -> pd.Da
     if d.empty:
         return pd.DataFrame()
     return d.pivot_table(index=["core_level", "component"], columns="sample", values="value", aggfunc="first")
+
+
+def report_parse_counts(data: bytes, name: str, bands: pd.DataFrame, act: pd.DataFrame) -> dict:
+    """How many Curve Fit Summaries / Atomic Concentration Tables the report contains vs how many were read."""
+    if str(name).lower().endswith(".pptx"):
+        from .multipak import pptx_slide_texts
+        text = "\n".join(t for _, t in pptx_slide_texts(data))
+    else:
+        text = data.decode("utf-8-sig", errors="replace")
+    found_fit = text.count("Curve Fit Summary")
+    found_act = text.count("Atomic Concentration Table")
+    read_fit = int(bands["summary_index"].nunique()) if len(bands) else 0
+    read_act = int(act["data_file"].nunique()) if len(act) else 0
+    return {"curve_fit_summaries_found": found_fit, "curve_fit_summaries_read": read_fit,
+            "atomic_concentration_tables_found": found_act, "atomic_concentration_tables_read": read_act,
+            "complete": read_fit >= found_fit and read_act >= found_act}

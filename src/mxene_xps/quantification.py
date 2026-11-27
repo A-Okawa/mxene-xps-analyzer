@@ -59,6 +59,9 @@ class QuantOptions:
     provisional_reasons: tuple = ()  # extra reasons from KB calibration_status (e.g. D4 calibration-sensitive)
     phase: str = "MXene"            # "MXene" or "MAX"
     a_target: Optional[float] = None
+    # Same (core_level, component) twice in one sample: "error" (user tables; a copy/paste slip doubles an area) or
+    # "sum" (provider bands that carry the same neutral label, e.g. two unresolved bands below one window; recorded).
+    duplicate_components: str = "error"
 
 
 @dataclass
@@ -99,6 +102,14 @@ def quantify_sample(df: pd.DataFrame, rsf: dict[str, float], opt: QuantOptions) 
     if t.empty:
         raise ValueError(f"{sample}: no component areas entered; fill in the provider areas first.")
     warnings: list[str] = list(pt.notes)
+    dup = t[t.duplicated(["core_level", "component"], keep=False)]
+    if len(dup):
+        listing = "; ".join(f"{c} / {n} (table rows {', '.join(str(i + 1) for i in g.index)})"
+                            for (c, n), g in dup.groupby(["core_level", "component"], sort=False))
+        if opt.duplicate_components == "error":
+            raise ValueError(f"{sample}: duplicate component row(s): {listing}. Each component may appear once per "
+                             "sample; remove or merge the duplicates explicitly.")
+        warnings.append(f"Duplicate component labels were summed: {listing}.")
     t = t.copy()
     t["corrected_area"] = corrected_areas(t, rsf, opt.input_mode)
 
